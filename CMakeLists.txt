@@ -34,6 +34,7 @@ add_library(qbt_core STATIC
     src/portfolio.cpp
     src/engine.cpp
     src/strategies.cpp
+    src/metrics.cpp
 )
 target_include_directories(qbt_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -70,5 +71,6 @@ if(QBT_BUILD_TESTS)
     qbt_add_test(test_broker_portfolio tests/test_broker_portfolio.cpp)
     qbt_add_test(test_engine tests/test_engine.cpp)
     qbt_add_test(test_strategies tests/test_strategies.cpp)
+    qbt_add_test(test_metrics tests/test_metrics.cpp)
 endif()
 
