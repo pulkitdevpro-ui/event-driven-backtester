@@ -105,4 +105,32 @@ TEST(MetricsTest, HandlesEdgeCasesAndValidatesOptions) {
                  std::invalid_argument);
 }
 
+TEST(MetricsTest, CagrUsesCurveStartEquityAndHandlesEmptyCurveCommissionAndBankruptcy) {
+    // Curve starts at 110 (already +10% above initial_capital=100) and ends at 121 (+10% over 1 year).
+    const std::vector<qbt::EquityPoint> shifted = {
+        make_point(1, 110.0),
+        make_point(2, 121.0),
+    };
+    const qbt::Metrics m_shifted = qbt::compute_metrics(shifted, {}, 100.0, {1.0, 0.0});
+    EXPECT_NEAR(m_shifted.total_return, 0.21, 1e-12);
+    EXPECT_NEAR(m_shifted.cagr, 0.10, 1e-12);
+
+    // Empty equity curve with closed trades should still report total commissions from trades.
+    const std::vector<qbt::ClosedTrade> trades = {
+        {"AAA", qbt::Side::Buy, 10, 10.0, 12.0, 20.0, 3.5, 16.5, 20230101000000LL, 20230102000000LL},
+    };
+    const qbt::Metrics m_comm = qbt::compute_metrics({}, trades, 1000.0);
+    EXPECT_NEAR(m_comm.total_commission, 3.5, 1e-12);
+
+    // Crossing from positive to negative equity emits -1.0 return on the blow-up bar.
+    const std::vector<qbt::EquityPoint> wipeout = {
+        make_point(1, 100.0),
+        make_point(2, -50.0),
+        make_point(3, -50.0),
+    };
+    const qbt::Metrics m_wipe = qbt::compute_metrics(wipeout, {}, 100.0, {2.0, 0.0});
+    EXPECT_DOUBLE_EQ(m_wipe.cagr, -1.0);
+    EXPECT_LT(m_wipe.sharpe_ratio, 0.0);
+}
+
 }  // namespace

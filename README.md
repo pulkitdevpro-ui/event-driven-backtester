@@ -36,23 +36,23 @@ Per incoming bar `(ts, symbol)`, `Engine::run` strictly enforces:
 
 ## 3. Design Decisions
 
-- **Look-ahead protection**: `SimulatedBroker::process_bar` checks `bar.ts > order.submitted_ts`. Orders decided on bar `t` can never fill on bar `t`, nor on another symbol's bar sharing the same timestamp. Strategies only see a restricted `Context` interface.
+- **Look-ahead protection**: `SimulatedBroker::process_bar` checks `bar.ts > order.submitted_ts` and skips halted/zero-volume bars (`bar.volume <= 0`). Orders decided on bar `t` can never fill on bar `t`, nor on another symbol's bar sharing the same timestamp. Strategies only see a restricted `Context` interface, and `on_end()` disallows new orders.
 - **Cost & execution model**:
-  - Market orders fill at the next bar's `open` adjusted adversely by `slippage_bps`: `open * (1 + bps/10000)` for buys, `open * (1 - bps/10000)` for sells.
+  - Market orders fill at the next tradable bar's `open` adjusted adversely by `slippage_bps`: `open * (1 + bps/10000)` for buys, `open * (1 - bps/10000)` for sells.
   - Limit orders are good-til-cancelled (GTC) and support cancellation. Limit buys fill at `min(open, limit)` when `low <= limit`; limit sells fill at `max(open, limit)` when `high >= limit`. No extra adverse slippage is applied past the limit price because a limit guarantees fill at or better than the limit.
-  - Commissions apply to every fill: `max(min_commission, qty * per_share + notional * comm_bps / 10000)`.
+  - Commissions apply to every fill: `max(min_commission, qty * per_share + notional * comm_bps / 10000)` (with finite-overflow checks).
 - **Portfolio accounting identity**: `realised_pnl` tracks gross closed-leg P&L and `total_commission` tracks cumulative fees, maintaining:
   `equity == initial_capital + realised_pnl + unrealised_pnl - total_commission`
   across partial closes, short positions, and long-to-short flips. Entry commissions are allocated proportionally to closed shares in `ClosedTrade::net_pnl`.
-- **CSV validation & safety**: Files are treated as untrusted input with a 500 MB file-size limit, 64 KB line-length limit, strict decimal parsing (rejecting `null`, `NaN`, `Inf`, hex floats, and trailing garbage), Gregorian leap-year validation (rejects `2023-02-29`), OHLC consistency checks, bounded warning capture, and deterministic `(ts, symbol)` sorting with keep-first deduplication. `Adj Close` is ignored.
+- **CSV validation & safety**: Files are treated as untrusted input with a 500 MB file-size limit (enforced both pre-open and cumulatively while streaming to guard against TOCTOU), 64 KB line payload limit (CRLF-safe), strict C-locale decimal grammar (rejecting `null`, `NaN`, `Inf`, hex floats, and trailing garbage), UTF-8 BOM stripping prior to header trimming, Gregorian leap-year validation (rejects `2023-02-29`), OHLC consistency checks, bounded warning capture, and deterministic `(ts, symbol)` sorting with keep-first deduplication. `Adj Close` is ignored.
 - **Timestamps**: Stored as `int64_t` packed `YYYYMMDDhhmmss` so numeric comparisons match chronological order without timezone or floating-point drift.
-- **Indicators**: Header-only O(1) `RingBuffer`, `SMA`, `EMA` (seeded by the first period SMA), and `RollingStats` using Welford's online update with exact sliding-window replacement (variance clamped at `>= 0.0`, flat windows return `zscore = 0.0`).
+- **Indicators**: Header-only amortized O(1) `RingBuffer`, `SMA`, `EMA` (seeded by the first period SMA), and `RollingStats` using Welford's online update with sliding-window replacement, cancellation detection, periodic exact resync, and scale-relative flatness tolerance (`1e-12 * max(1, |mean|)`).
 - **Strategies**:
   - `BuyAndHold`: enters each symbol once on its first bar.
   - `SmaCrossover`: trades only when `fast` vs `slow` regime changes (`fast == slow` holds prior state).
-  - `ZScoreMeanReversion`: enters long when `z <= -entry_z` (and short when `allow_short && z >= entry_z`), exiting long when `z >= -exit_z` and short when `z <= exit_z`.
-- **Metrics definitions**: Periodic simple returns are computed across consecutive equity points (`E_i / E_{i-1} - 1`). Annualization uses configurable `periods_per_year` (default `252`) and `risk_free_rate` (default `0`). Sortino uses target downside deviation across all `N` return periods. Max drawdown duration counts consecutive bars spent strictly below the prior equity peak. Flat/degenerate series yield `0.0` for ratio metrics rather than `NaN`.
-- **CLI safety**: Rejects invalid numeric values (`NaN`/`Inf`, negative periods, `capital <= 0`, `fast >= slow`, `exit_z >= entry_z`, `slippage_bps >= 10000`, oversized sweep grids > 10,000 combos). Output paths reject `..` traversal and verify resolved file destinations stay within the target directory (and within cwd for relative `--out` paths).
+  - `ZScoreMeanReversion`: enters long when `z <= -entry_z` (and short when `allow_short && z >= entry_z`), exiting long when `z >= -exit_z` and short when `z <= exit_z`. Enforces Samuelson's sample z-score bound `entry_z < (window - 1) / sqrt(window)`.
+- **Metrics definitions**: Periodic simple returns are computed across consecutive equity points (`E_i / E_{i-1} - 1`, emitting `-1.0` when crossing from positive to `<= 0` equity). `CAGR` uses `final_equity / equity_curve.front().equity` over `(equity_curve.size() - 1) / periods_per_year` years so it stays consistent with the return series. Annualization uses configurable `periods_per_year` (default `252`) and `risk_free_rate` (default `0`). Sharpe uses sample stddev (`N - 1`); Sortino uses target downside deviation across all `N` return periods. Max drawdown duration counts consecutive bars spent strictly below the prior equity peak. Flat/degenerate series yield `0.0` for ratio metrics rather than `NaN`. Closed-trade ratios display `N/A` in the CLI when `trade_count == 0`.
+- **CLI safety**: Uses strict decimal/ASCII-digit argument parsing (rejects `NaN`/`Inf`, hex floats, leading whitespace/`+`, negative periods, `capital <= 0`, `fast >= slow`, `exit_z >= entry_z`, unreachable `entry_z`, `slippage_bps >= 10000`, oversized sweep grids > 10,000 combos, duplicate inferred symbols, and flags incompatible with the chosen strategy). Multi-symbol runs default `--weight` to `1 / N` unless specified explicitly. Output paths reject `..` traversal; relative `--out` paths are additionally restricted within the current working directory (absolute `--out` paths are permitted as long as they contain no `..` traversal).
 - **Determinism**: `tools/gen_data.cpp` uses explicit Box-Muller sampling from a 53-bit `std::mt19937_64` uniform draw (avoiding stdlib-dependent `std::normal_distribution` differences).
 - **Pinned fallback dependency**: CMake looks for an installed GoogleTest first; if absent, `FetchContent` pulls `googletest` pinned to tag `v1.14.0`.
 - **Error-free warnings**: Built with `-Wall -Wextra -Wpedantic -Wshadow` (or `/W4 /permissive-` on MSVC).
@@ -172,11 +172,11 @@ private:
 
 **Current limitations:**
 - **Daily bars**: the engine supports timestamped bars down to seconds, but bundled sample data and default annualization (`252`) target daily equity bars.
-- **No partial fills or queue priority**: orders fill completely once trigger conditions are met.
+- **No partial fills, queue priority, or trade-through requirement**: orders fill completely once trigger conditions are met (limit orders fill on exact touch `low == limit` or `high == limit` as long as `volume > 0`).
 - **No market impact or liquidity constraints**: execution price does not degrade with order size relative to bar volume.
-- **No margin, leverage checks, or borrow costs**: short positions do not pay borrow fees and cash can dip slightly negative on gap-up market opens after close-based sizing.
+- **No margin, leverage checks, or borrow costs**: short positions do not pay borrow fees and cash can dip slightly negative on gap-up market opens after close-based sizing (though `order_target_percent` refuses to open new positions when `equity <= 0`).
 - **No corporate-action modeling**: Yahoo `Adj Close` is ignored; splits and dividends must be pre-adjusted if testing real equities.
-- **Synthetic sample data**: bundled CSVs are generated via a Markov-switching GBM model, not real market history.
+- **Synthetic sample data**: bundled CSVs are generated via a Markov-switching GBM model whose stationary bear-regime weight is ~22%, which explains why 2 of the 3 sample tickers declined over the 10-year window.
 
 **Possible future work:**
 - Volume-participation limits and partial fills

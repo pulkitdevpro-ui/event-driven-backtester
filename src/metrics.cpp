@@ -23,7 +23,15 @@ Metrics compute_metrics(const std::vector<EquityPoint>& equity_curve,
     Metrics m;
     m.initial_capital = initial_capital;
     m.final_equity = equity_curve.empty() ? initial_capital : equity_curve.back().equity;
-    m.total_commission = equity_curve.empty() ? 0.0 : equity_curve.back().total_commission;
+    if (!equity_curve.empty()) {
+        m.total_commission = equity_curve.back().total_commission;
+    } else {
+        double comm_sum = 0.0;
+        for (const ClosedTrade& trade : closed_trades) {
+            comm_sum += trade.commission;
+        }
+        m.total_commission = comm_sum;
+    }
     m.total_return = (m.final_equity / initial_capital) - 1.0;
 
     // Trade-level statistics use net P&L (after allocated entry + exit commissions).
@@ -87,21 +95,27 @@ Metrics compute_metrics(const std::vector<EquityPoint>& equity_curve,
     returns.reserve(equity_curve.size() - 1);
     for (std::size_t i = 1; i < equity_curve.size(); ++i) {
         const double prev_eq = equity_curve[i - 1].equity;
-        if (prev_eq <= 0.0 || !std::isfinite(prev_eq) || !std::isfinite(equity_curve[i].equity)) {
+        const double cur_eq = equity_curve[i].equity;
+        if (!std::isfinite(prev_eq) || !std::isfinite(cur_eq)) {
             returns.push_back(0.0);
+        } else if (prev_eq <= 0.0) {
+            returns.push_back(0.0);
+        } else if (cur_eq <= 0.0) {
+            returns.push_back(-1.0);
         } else {
-            returns.push_back((equity_curve[i].equity / prev_eq) - 1.0);
+            returns.push_back((cur_eq / prev_eq) - 1.0);
         }
     }
 
     const std::size_t n = returns.size();
     const double n_d = static_cast<double>(n);
     const double years = n_d / opts.periods_per_year;
+    const double start_eq = equity_curve.front().equity;
     if (years > 0.0) {
-        if (m.final_equity <= 0.0) {
-            m.cagr = -1.0;
+        if (start_eq <= 0.0 || m.final_equity <= 0.0) {
+            m.cagr = (m.final_equity <= 0.0) ? -1.0 : 0.0;
         } else {
-            m.cagr = std::pow(m.final_equity / initial_capital, 1.0 / years) - 1.0;
+            m.cagr = std::pow(m.final_equity / start_eq, 1.0 / years) - 1.0;
         }
     }
 

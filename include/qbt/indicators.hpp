@@ -75,10 +75,14 @@ private:
     std::size_t count_ = 0;
 };
 
-// Simple Moving Average maintained in O(1) per bar using a rolling sum over a RingBuffer.
+// Simple Moving Average maintained in amortized O(1) per bar using a rolling sum over a RingBuffer,
+// with periodic exact resync to prevent floating-point cancellation drift over long streams.
 class SMA {
 public:
-    explicit SMA(std::size_t period) : period_(period), window_(period) {
+    explicit SMA(std::size_t period)
+        : period_(period),
+          window_(period),
+          resync_interval_(std::max<std::size_t>(1024, period * 64)) {
         if (period == 0) {
             throw std::invalid_argument("SMA period must be > 0");
         }
@@ -89,10 +93,16 @@ public:
         if (!std::isfinite(value)) {
             throw std::invalid_argument("SMA received non-finite value");
         }
+        const double prev_abs_sum = std::abs(sum_);
         if (const auto evicted = window_.push(value); evicted.has_value()) {
             sum_ -= *evicted;
         }
         sum_ += value;
+        ++updates_since_resync_;
+        if (updates_since_resync_ >= resync_interval_ ||
+            (prev_abs_sum > 0.0 && std::abs(sum_) <= 1e-8 * prev_abs_sum)) {
+            recompute();
+        }
         return current();
     }
 
@@ -111,15 +121,27 @@ public:
     void reset() noexcept {
         window_.clear();
         sum_ = 0.0;
+        updates_since_resync_ = 0;
     }
 
 private:
+    void recompute() noexcept {
+        double acc = 0.0;
+        for (std::size_t i = 0; i < window_.size(); ++i) {
+            acc += window_[i];
+        }
+        sum_ = acc;
+        updates_since_resync_ = 0;
+    }
+
     [[nodiscard]] double current() const noexcept {
         return sum_ / static_cast<double>(window_.size());
     }
 
     std::size_t period_;
     RingBuffer<double> window_;
+    std::size_t resync_interval_;
+    std::size_t updates_since_resync_ = 0;
     double sum_ = 0.0;
 };
 
@@ -179,17 +201,21 @@ private:
     bool initialized_ = false;
 };
 
-// Sliding-window mean, variance, standard deviation, and z-score maintained in O(1)
-// using Welford's online update paired with the exact sliding-window replacement recurrence.
+// Sliding-window mean, variance, standard deviation, and z-score maintained in amortized O(1)
+// using Welford's online update paired with exact sliding-window replacement, cancellation
+// detection, and periodic two-pass resync to prevent permanent numerical drift after outliers.
 class RollingStats {
 public:
-    explicit RollingStats(std::size_t window) : window_size_(window), buffer_(window) {
+    explicit RollingStats(std::size_t window)
+        : window_size_(window),
+          buffer_(window),
+          resync_interval_(std::max<std::size_t>(1024, window * 64)) {
         if (window == 0) {
             throw std::invalid_argument("RollingStats window must be > 0");
         }
     }
 
-    // Adds a finite sample and updates mean/M2 in O(1) without storing recomputation loops.
+    // Adds a finite sample and updates mean/M2 in amortized O(1) while guarding cancellation.
     void update(double value) {
         if (!std::isfinite(value)) {
             throw std::invalid_argument("RollingStats received non-finite value");
@@ -197,14 +223,18 @@ public:
         last_ = value;
 
         if (const auto evicted = buffer_.push(value); evicted.has_value()) {
+            const double prev_m2 = m2_;
             const double old_x = *evicted;
             const double old_mean = mean_;
             const double n = static_cast<double>(window_size_);
             const double delta = value - old_x;
             mean_ += delta / n;
             m2_ += delta * ((value - mean_) + (old_x - old_mean));
-            if (m2_ < 0.0) {
-                m2_ = 0.0;
+            ++updates_since_resync_;
+            // Resync immediately when large cancellation could leave residual variance on flat windows.
+            if (m2_ < 0.0 || updates_since_resync_ >= resync_interval_ ||
+                (prev_m2 > 0.0 && m2_ <= 1e-8 * prev_m2)) {
+                recompute();
             }
         } else {
             const double n = static_cast<double>(buffer_.size());
@@ -261,12 +291,14 @@ public:
     }
 
     // Computes z-score of an arbitrary finite value against the current window distribution.
+    // Uses a scale-relative flatness guard so constant high-priced windows yield 0.0.
     [[nodiscard]] std::optional<double> zscore_of(double value, bool sample = true) const noexcept {
         if (!ready() || !std::isfinite(value)) {
             return std::nullopt;
         }
         const auto sd = stddev(sample);
-        if (!sd.has_value() || *sd <= 1e-12) {
+        const double scale = std::max(1.0, std::abs(mean_));
+        if (!sd.has_value() || *sd <= 1e-12 * scale) {
             return 0.0;
         }
         return (value - mean_) / *sd;
@@ -276,12 +308,37 @@ public:
         buffer_.clear();
         mean_ = 0.0;
         m2_ = 0.0;
+        updates_since_resync_ = 0;
         last_.reset();
     }
 
 private:
+    void recompute() noexcept {
+        const std::size_t n = buffer_.size();
+        if (n == 0) {
+            mean_ = 0.0;
+            m2_ = 0.0;
+            updates_since_resync_ = 0;
+            return;
+        }
+        double mean = 0.0;
+        double m2 = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double x = buffer_[i];
+            const double delta = x - mean;
+            mean += delta / static_cast<double>(i + 1);
+            const double delta2 = x - mean;
+            m2 += delta * delta2;
+        }
+        mean_ = mean;
+        m2_ = std::max(0.0, m2);
+        updates_since_resync_ = 0;
+    }
+
     std::size_t window_size_;
     RingBuffer<double> buffer_;
+    std::size_t resync_interval_;
+    std::size_t updates_since_resync_ = 0;
     double mean_ = 0.0;
     double m2_ = 0.0;
     std::optional<double> last_;

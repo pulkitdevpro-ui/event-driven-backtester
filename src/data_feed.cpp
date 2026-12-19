@@ -4,8 +4,10 @@
 #include <cctype>
 #include <cmath>
 #include <fstream>
+#include <locale>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 
@@ -48,28 +50,52 @@ void record_warning(LoadStats& stats, std::size_t max_warnings, std::string msg)
 }
 
 bool read_line_bounded(std::ifstream& in, std::string& line, std::size_t max_bytes,
-                       bool& exceeded_limit) {
+                       std::uint64_t& bytes_read, std::uint64_t max_file_bytes,
+                       bool& exceeded_limit, bool& file_exceeded) {
     line.clear();
     exceeded_limit = false;
+    file_exceeded = false;
 
     char ch = '\0';
     bool got_any = false;
     while (in.get(ch)) {
+        ++bytes_read;
+        if (bytes_read > max_file_bytes) {
+            file_exceeded = true;
+            return false;
+        }
         got_any = true;
         if (ch == '\n') {
             break;
         }
+        if (ch == '\r') {
+            // Treat CRLF line endings cleanly without counting '\r' toward line payload length.
+            if (in.peek() == '\n') {
+                in.get(ch);
+                ++bytes_read;
+                if (bytes_read > max_file_bytes) {
+                    file_exceeded = true;
+                    return false;
+                }
+            }
+            break;
+        }
         if (line.size() >= max_bytes) {
             exceeded_limit = true;
-            // Drain rest of oversized line so the next read starts cleanly on a new row.
-            while (in.get(ch) && ch != '\n') {
+            // Drain rest of oversized line while still bounding total bytes read.
+            while (in.get(ch)) {
+                ++bytes_read;
+                if (bytes_read > max_file_bytes) {
+                    file_exceeded = true;
+                    return false;
+                }
+                if (ch == '\n') {
+                    break;
+                }
             }
             break;
         }
         line.push_back(ch);
-    }
-    if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
     }
     return got_any;
 }
@@ -132,34 +158,64 @@ bool split_csv_line(std::string_view line, std::vector<std::string>& fields,
     return true;
 }
 
+bool is_strict_decimal(std::string_view s) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    std::size_t i = 0;
+    if (s[i] == '+' || s[i] == '-') {
+        ++i;
+        if (i >= s.size()) {
+            return false;
+        }
+    }
+    bool has_digits = false;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        has_digits = true;
+        ++i;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            has_digits = true;
+            ++i;
+        }
+    }
+    if (!has_digits) {
+        return false;
+    }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+            ++i;
+        }
+        bool has_exp_digits = false;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            has_exp_digits = true;
+            ++i;
+        }
+        if (!has_exp_digits) {
+            return false;
+        }
+    }
+    return i == s.size();
+}
+
 std::optional<double> parse_strict_double(std::string_view raw) {
     const std::string trimmed = trim_ascii(raw);
-    if (trimmed.empty()) {
+    // Strict decimal grammar rejects empty, null, NaN, Inf, hex floats, and trailing garbage
+    // before parsing under the classic C locale so host LC_NUMERIC cannot break commas/dots.
+    if (!is_strict_decimal(trimmed)) {
         return std::nullopt;
     }
-    const std::string lower = to_lower_ascii(trimmed);
-    if (lower == "null" || lower == "na" || lower == "n/a" || lower == "nan" || lower == "inf" ||
-        lower == "+inf" || lower == "-inf" || lower == "infinity" || lower == "+infinity" ||
-        lower == "-infinity") {
+    std::istringstream iss(trimmed);
+    iss.imbue(std::locale::classic());
+    double val = 0.0;
+    iss >> val;
+    if (iss.fail() || !iss.eof() || !std::isfinite(val)) {
         return std::nullopt;
     }
-    // Reject hex floats and leading whitespace (already trimmed) so CSV values stay strictly decimal.
-    if (lower.rfind("0x", 0) == 0 || lower.rfind("+0x", 0) == 0 || lower.rfind("-0x", 0) == 0) {
-        return std::nullopt;
-    }
-
-    try {
-        std::size_t idx = 0;
-        const double val = std::stod(trimmed, &idx);
-        if (idx != trimmed.size() || !std::isfinite(val)) {
-            return std::nullopt;
-        }
-        return val;
-    } catch (const std::invalid_argument&) {
-        return std::nullopt;
-    } catch (const std::out_of_range&) {
-        return std::nullopt;
-    }
+    return val;
 }
 
 struct HeaderIndices {
@@ -185,12 +241,14 @@ HeaderIndices parse_header(const std::vector<std::string>& cols) {
     };
 
     for (std::size_t i = 0; i < cols.size(); ++i) {
-        std::string name = to_lower_ascii(trim_ascii(cols[i]));
-        if (i == 0 && name.size() >= 3 && static_cast<unsigned char>(name[0]) == 0xEF &&
-            static_cast<unsigned char>(name[1]) == 0xBB &&
-            static_cast<unsigned char>(name[2]) == 0xBF) {
-            name.erase(0, 3);
+        std::string_view raw_col = cols[i];
+        // Strip UTF-8 BOM before trimming so "\xEF\xBB\xBF Date" matches "date".
+        if (i == 0 && raw_col.size() >= 3 && static_cast<unsigned char>(raw_col[0]) == 0xEF &&
+            static_cast<unsigned char>(raw_col[1]) == 0xBB &&
+            static_cast<unsigned char>(raw_col[2]) == 0xBF) {
+            raw_col.remove_prefix(3);
         }
+        const std::string name = to_lower_ascii(trim_ascii(raw_col));
         if (name == "date" || name == "timestamp") {
             assign_once(idx.date, i, "date/timestamp");
         } else if (name == "open") {
@@ -262,11 +320,14 @@ LoadResult load_csv_bars(const std::filesystem::path& path, const std::string& s
     LoadResult result;
     std::string line;
     bool line_too_long = false;
+    bool file_exceeded = false;
+    std::uint64_t bytes_read = 0;
     std::size_t line_no = 0;
 
     // Skip any leading blank lines before the header.
     bool got_header = false;
-    while (read_line_bounded(in, line, opts.max_line_bytes, line_too_long)) {
+    while (read_line_bounded(in, line, opts.max_line_bytes, bytes_read, opts.max_file_bytes,
+                             line_too_long, file_exceeded)) {
         ++line_no;
         if (line_too_long) {
             throw std::runtime_error("CSV header line exceeds maximum allowed length");
@@ -275,6 +336,10 @@ LoadResult load_csv_bars(const std::filesystem::path& path, const std::string& s
             got_header = true;
             break;
         }
+    }
+    if (file_exceeded) {
+        throw std::runtime_error("CSV file exceeds maximum allowed size of " +
+                                 std::to_string(opts.max_file_bytes) + " bytes: " + path.string());
     }
     if (!got_header) {
         throw std::runtime_error("CSV file is empty: " + path.string());
@@ -289,7 +354,8 @@ LoadResult load_csv_bars(const std::filesystem::path& path, const std::string& s
     const HeaderIndices hdr = parse_header(fields);
 
     std::vector<Bar> parsed;
-    while (read_line_bounded(in, line, opts.max_line_bytes, line_too_long)) {
+    while (read_line_bounded(in, line, opts.max_line_bytes, bytes_read, opts.max_file_bytes,
+                             line_too_long, file_exceeded)) {
         ++line_no;
         if (line_too_long) {
             ++result.stats.total_rows;
@@ -349,6 +415,13 @@ LoadResult load_csv_bars(const std::filesystem::path& path, const std::string& s
         }
         parsed.push_back(std::move(bar));
     }
+    if (file_exceeded) {
+        throw std::runtime_error("CSV file exceeds maximum allowed size of " +
+                                 std::to_string(opts.max_file_bytes) + " bytes: " + path.string());
+    }
+    if (in.bad()) {
+        throw std::runtime_error("I/O error while reading CSV file: " + path.string());
+    }
 
     // Stable sort keeps the first occurrence of duplicate timestamps deterministic.
     std::stable_sort(parsed.begin(), parsed.end(),
@@ -387,6 +460,8 @@ void HistoricalFeed::add_bars(std::vector<Bar> bars) {
     for (Bar& bar : bars) {
         bars_.push_back(std::move(bar));
     }
+    // Reset cursor so mid-iteration additions can never leave cursor_ past a shrunk vector.
+    cursor_ = 0;
     finalized_ = false;
 }
 

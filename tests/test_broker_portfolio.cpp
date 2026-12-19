@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 #include "qbt/broker.hpp"
@@ -158,6 +160,57 @@ TEST(PortfolioTest, RejectsInvalidInitialCapitalAndFills) {
     EXPECT_THROW(pf.apply_fill({1, "AAA", qbt::Side::Buy, 0, 10.0, 0.0, 0.0,
                                 qbt::parse_timestamp("2023-01-02")}),
                  std::invalid_argument);
+    EXPECT_THROW(pf.apply_fill({1, "AAA", qbt::Side::Buy, 10, 10.0, 0.0, -1.0,
+                                qbt::parse_timestamp("2023-01-02")}),
+                 std::invalid_argument);
+}
+
+TEST(BrokerTest, SkipsZeroVolumeBarsAndSupportsCancelAllAndCommissionOverflow) {
+    qbt::SimulatedBroker broker;
+    const auto d1 = make_bar("2023-01-02", "AAA", 100.0, 105.0, 99.0, 102.0);
+    qbt::Bar halted{qbt::parse_timestamp("2023-01-03"), "AAA", 103.0, 104.0, 100.0, 102.0, 0.0};
+    const auto d3 = make_bar("2023-01-04", "AAA", 104.0, 106.0, 101.0, 105.0);
+
+    broker.submit_order("AAA", qbt::Side::Buy, qbt::OrderType::Market, 10, d1.ts);
+    EXPECT_TRUE(broker.process_bar(halted).empty());
+    ASSERT_EQ(broker.open_orders().size(), 1u);
+
+    const auto fills = broker.process_bar(d3);
+    ASSERT_EQ(fills.size(), 1u);
+    EXPECT_EQ(fills[0].ts, d3.ts);
+    EXPECT_DOUBLE_EQ(fills[0].price, 104.0);
+
+    broker.submit_order("AAA", qbt::Side::Buy, qbt::OrderType::Limit, 5, d1.ts, 90.0);
+    broker.submit_order("BBB", qbt::Side::Buy, qbt::OrderType::Limit, 5, d1.ts, 90.0);
+    EXPECT_EQ(broker.cancel_all("AAA"), 1u);
+    EXPECT_EQ(broker.open_orders().size(), 1u);
+    EXPECT_EQ(broker.cancel_all(), 1u);
+    EXPECT_TRUE(broker.open_orders().empty());
+
+    qbt::CostModel cm{0.0, 10.0, 0.0, 0.0};
+    EXPECT_THROW((void)cm.compute_commission(1000000000LL, 1e305), std::overflow_error);
+}
+
+TEST(PortfolioTest, HandlesInt64MinPositionAndResetSafely) {
+    qbt::Portfolio pf(1e18);
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    const auto t1 = qbt::parse_timestamp("2023-01-02");
+    const auto t2 = qbt::parse_timestamp("2023-01-03");
+    const auto t3 = qbt::parse_timestamp("2023-01-04");
+
+    // Drive position to INT64_MIN using tiny positive price so notional remains finite.
+    pf.apply_fill({1, "PENNY", qbt::Side::Sell, kMax, 1e-10, 0.0, 0.0, t1});
+    pf.apply_fill({2, "PENNY", qbt::Side::Sell, 1, 1e-10, 0.0, 0.0, t2});
+    EXPECT_EQ(pf.position_quantity("PENNY"), std::numeric_limits<std::int64_t>::min());
+
+    // Opposite-side buy must compute |INT64_MIN| cleanly without signed overflow UB.
+    pf.apply_fill({3, "PENNY", qbt::Side::Buy, 10, 1e-10, 0.0, 0.0, t3});
+    EXPECT_EQ(pf.position_quantity("PENNY"), std::numeric_limits<std::int64_t>::min() + 10);
+
+    pf.reset();
+    EXPECT_EQ(pf.position_quantity("PENNY"), 0);
+    EXPECT_DOUBLE_EQ(pf.cash(), 1e18);
+    EXPECT_TRUE(pf.closed_trades().empty());
 }
 
 }  // namespace

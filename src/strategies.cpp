@@ -68,6 +68,9 @@ void SmaCrossover::on_bar(const Bar& bar, Context& ctx) {
     if (target_regime == state.regime) {
         return;
     }
+    if (target_regime != 0 && ctx.equity() <= 0.0) {
+        return;
+    }
     state.regime = target_regime;
     const double target_weight = static_cast<double>(target_regime) * weight_;
     ctx.emit_signal(bar.symbol, target_weight);
@@ -86,6 +89,14 @@ ZScoreMeanReversion::ZScoreMeanReversion(std::size_t window, double entry_z, dou
     }
     if (!std::isfinite(entry_z_) || entry_z_ <= 0.0) {
         throw std::invalid_argument("ZScoreMeanReversion entry_z must be finite and > 0");
+    }
+    // By Samuelson's inequality, sample |z| over window N cannot exceed (N-1)/sqrt(N).
+    const double n_d = static_cast<double>(window_);
+    const double max_sample_z = (n_d - 1.0) / std::sqrt(n_d);
+    if (entry_z_ >= max_sample_z) {
+        throw std::invalid_argument(
+            "ZScoreMeanReversion entry_z is unreachable: must be < (window - 1) / sqrt(window) = " +
+            std::to_string(max_sample_z));
     }
     if (!std::isfinite(exit_z_) || exit_z_ < 0.0 || exit_z_ >= entry_z_) {
         throw std::invalid_argument(
@@ -133,6 +144,9 @@ void ZScoreMeanReversion::on_bar(const Bar& bar, Context& ctx) {
     }
 
     if (target_regime == state.regime) {
+        return;
+    }
+    if (target_regime != 0 && ctx.equity() <= 0.0) {
         return;
     }
     state.regime = target_regime;

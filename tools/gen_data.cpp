@@ -108,11 +108,16 @@ std::filesystem::path validate_output_dir(const std::filesystem::path& raw_out) 
 }
 
 std::uint64_t parse_u64_arg(std::string_view text, const char* name) {
-    if (text.empty() || text.front() == '-') {
+    if (text.empty()) {
         throw std::invalid_argument(std::string("Invalid non-negative integer for ") + name);
     }
-    std::size_t idx = 0;
+    for (char ch : text) {
+        if (ch < '0' || ch > '9') {
+            throw std::invalid_argument(std::string("Expected ASCII digits for ") + name);
+        }
+    }
     const std::string s(text);
+    std::size_t idx = 0;
     const std::uint64_t val = std::stoull(s, &idx);
     if (idx != s.size()) {
         throw std::invalid_argument(std::string("Trailing characters in ") + name);
@@ -124,8 +129,17 @@ int parse_int_arg(std::string_view text, const char* name) {
     if (text.empty()) {
         throw std::invalid_argument(std::string("Empty integer for ") + name);
     }
-    std::size_t idx = 0;
+    std::size_t start = (text.front() == '-') ? 1 : 0;
+    if (start >= text.size()) {
+        throw std::invalid_argument(std::string("Invalid integer for ") + name);
+    }
+    for (std::size_t i = start; i < text.size(); ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+            throw std::invalid_argument(std::string("Expected ASCII integer for ") + name);
+        }
+    }
     const std::string s(text);
+    std::size_t idx = 0;
     const int val = std::stoi(s, &idx);
     if (idx != s.size()) {
         throw std::invalid_argument(std::string("Trailing characters in ") + name);

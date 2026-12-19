@@ -57,7 +57,6 @@ struct Order {
     std::int64_t quantity = 0;
     double limit_price = 0.0;
     Timestamp submitted_ts = 0;
-    std::size_t submitted_bar_index = 0;
 };
 
 // Executed trade returned by the broker after applying cost and slippage rules.

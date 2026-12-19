@@ -17,6 +17,8 @@ public:
 
     void set_now(Timestamp ts) noexcept { current_ts_ = ts; }
 
+    void set_post_run(bool post_run) noexcept { post_run_ = post_run; }
+
     void note_order_routed(const Order& order) {
         pending_ids_.erase(order.id);
         const std::int64_t signed_qty = (order.side == Side::Buy) ? order.quantity : -order.quantity;
@@ -121,7 +123,12 @@ public:
         if (!price.has_value() || !is_finite_positive(*price)) {
             return std::nullopt;
         }
-        const double target_notional = equity() * target_percent;
+        const double eq = equity();
+        // Never multiply non-positive equity by a non-zero target weight (would flip long->short).
+        if (target_percent != 0.0 && (!std::isfinite(eq) || eq <= 0.0)) {
+            return std::nullopt;
+        }
+        const double target_notional = (target_percent == 0.0) ? 0.0 : (eq * target_percent);
         const double raw_shares = std::trunc(target_notional / *price);
         constexpr double kMaxSafeShares = 9.0e15;  // keeps double->int64_t conversion exact
         if (!std::isfinite(raw_shares) || std::abs(raw_shares) > kMaxSafeShares) {
@@ -151,6 +158,9 @@ public:
 private:
     OrderId enqueue_order_event(const std::string& symbol, Side side, OrderType type,
                                 std::int64_t quantity, double limit_price) {
+        if (post_run_) {
+            throw std::logic_error("Cannot submit orders inside on_end()");
+        }
         if (symbol.empty()) {
             throw std::invalid_argument("Order symbol must not be empty");
         }
@@ -190,6 +200,7 @@ private:
     Portfolio& portfolio_;
     EventQueue& queue_;
     Timestamp current_ts_ = 0;
+    bool post_run_ = false;
     std::map<std::string, std::int64_t> pending_qty_;
     std::map<OrderId, std::pair<std::string, std::int64_t>> pending_ids_;
     std::set<OrderId> cancelled_pending_ids_;
@@ -293,6 +304,7 @@ BacktestResult Engine::run(HistoricalFeed& feed, Strategy& strategy) {
         portfolio.record_equity(prev_ts);
     }
 
+    ctx.set_post_run(true);
     strategy.on_end(ctx);
 
     result.final_equity = portfolio.equity();

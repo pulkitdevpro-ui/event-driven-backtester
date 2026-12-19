@@ -119,6 +119,8 @@ TEST(StrategiesTest, ValidatesConstructorArguments) {
     EXPECT_THROW(qbt::ZScoreMeanReversion(1, 2.0, 0.5), std::invalid_argument);
     EXPECT_THROW(qbt::ZScoreMeanReversion(10, 1.0, 1.0), std::invalid_argument);
     EXPECT_THROW(qbt::ZScoreMeanReversion(10, -2.0, 0.5), std::invalid_argument);
+    // Samuelson bound for window=5 is 4/sqrt(5) ~= 1.78885; entry_z=2.0 is unreachable.
+    EXPECT_THROW(qbt::ZScoreMeanReversion(5, 2.0, 0.5), std::invalid_argument);
 }
 
 }  // namespace

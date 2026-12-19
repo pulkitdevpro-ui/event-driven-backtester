@@ -149,4 +149,28 @@ TEST(IndicatorsTest, ConstantSeriesAndInvalidInputsHandledSafely) {
     EXPECT_EQ(sma.count(), 0u);
 }
 
+TEST(IndicatorsTest, RecoversExactZeroVarianceAfterExtremeSpikeAndHandlesHighScale) {
+    qbt::RollingStats stats(5);
+    qbt::SMA sma(5);
+
+    // Massive outlier entering then leaving a constant window must not leave residual drift.
+    stats.update(1e8);
+    sma.update(1e8);
+    for (int i = 0; i < 6; ++i) {
+        stats.update(100.0);
+        sma.update(100.0);
+    }
+    EXPECT_NEAR(*sma.value(), 100.0, 1e-12);
+    EXPECT_NEAR(*stats.mean(), 100.0, 1e-12);
+    EXPECT_DOUBLE_EQ(*stats.variance(), 0.0);
+    EXPECT_DOUBLE_EQ(*stats.zscore(), 0.0);
+
+    // Flat high-priced series must also yield zscore == 0.0 under scale-relative guard.
+    qbt::RollingStats high_stats(5);
+    for (int i = 0; i < 10; ++i) {
+        high_stats.update(1e6 + 0.0);
+    }
+    EXPECT_DOUBLE_EQ(*high_stats.zscore(), 0.0);
+}
+
 }  // namespace

@@ -28,7 +28,13 @@ double CostModel::compute_commission(std::int64_t quantity, double exec_price) c
     }
     const double qty = static_cast<double>(quantity);
     const double notional = qty * exec_price;
+    if (!std::isfinite(notional)) {
+        throw std::overflow_error("Order notional overflow during commission calculation");
+    }
     const double computed = qty * commission_per_share + notional * (commission_bps / 10000.0);
+    if (!std::isfinite(computed)) {
+        throw std::overflow_error("Commission calculation overflow");
+    }
     if (computed <= 0.0 && min_commission <= 0.0) {
         return 0.0;
     }
@@ -135,8 +141,9 @@ std::vector<Fill> SimulatedBroker::process_bar(const Bar& bar) {
 
     for (Order& order : open_orders_) {
         // Strict inequality guarantees an order decided on bar t can never fill on bar t
-        // (nor on another symbol's bar sharing the same timestamp).
-        if (order.symbol != bar.symbol || bar.ts <= order.submitted_ts) {
+        // (nor on another symbol's bar sharing the same timestamp). Zero-volume bars are
+        // treated as non-tradable/halted so orders wait for the next active bar.
+        if (order.symbol != bar.symbol || bar.ts <= order.submitted_ts || bar.volume <= 0.0) {
             remaining.push_back(std::move(order));
             continue;
         }

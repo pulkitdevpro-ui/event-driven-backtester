@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include <cstdint>
 #include <stdexcept>
 
 namespace qbt {
@@ -27,8 +27,23 @@ void Portfolio::apply_fill(const Fill& fill) {
     if (!std::isfinite(fill.commission) || fill.commission < 0.0) {
         throw std::invalid_argument("Fill commission must be finite and >= 0");
     }
+    if (!std::isfinite(fill.slippage_cost) || fill.slippage_cost < 0.0) {
+        throw std::invalid_argument("Fill slippage_cost must be finite and >= 0");
+    }
     if (!is_valid_timestamp(fill.ts)) {
         throw std::invalid_argument("Fill timestamp is invalid");
+    }
+
+    const double fill_qty_d = static_cast<double>(fill.quantity);
+    const double notional = fill_qty_d * fill.price;
+    if (!std::isfinite(notional)) {
+        throw std::overflow_error("Fill notional overflow for symbol " + fill.symbol);
+    }
+    const double next_cash =
+        (fill.side == Side::Buy) ? cash_ - (notional + fill.commission)
+                                 : cash_ + (notional - fill.commission);
+    if (!std::isfinite(next_cash)) {
+        throw std::overflow_error("Portfolio cash overflow for symbol " + fill.symbol);
     }
 
     const std::int64_t signed_qty = (fill.side == Side::Buy) ? fill.quantity : -fill.quantity;
@@ -45,13 +60,7 @@ void Portfolio::apply_fill(const Fill& fill) {
     const std::int64_t old_qty = pos.quantity;
     const std::int64_t new_qty = *new_qty_opt;
 
-    const double fill_qty_d = static_cast<double>(fill.quantity);
-    const double notional = fill_qty_d * fill.price;
-    if (fill.side == Side::Buy) {
-        cash_ -= (notional + fill.commission);
-    } else {
-        cash_ += (notional - fill.commission);
-    }
+    cash_ = next_cash;
     total_commission_ += fill.commission;
     pos.total_commission += fill.commission;
     last_prices_[fill.symbol] = fill.price;
@@ -71,11 +80,14 @@ void Portfolio::apply_fill(const Fill& fill) {
         return;
     }
 
-    // Opposite direction: close up to |old_qty|, then open any leftover on the opposite side.
-    const std::int64_t old_abs_i64 = (old_qty > 0) ? old_qty : -old_qty;
-    const std::int64_t close_qty = std::min(old_abs_i64, fill.quantity);
+    // Compute magnitude in uint64_t so old_qty == INT64_MIN never triggers signed overflow UB.
+    const std::uint64_t old_abs_u64 = (old_qty > 0)
+                                          ? static_cast<std::uint64_t>(old_qty)
+                                          : (0ULL - static_cast<std::uint64_t>(old_qty));
+    const std::uint64_t fill_qty_u64 = static_cast<std::uint64_t>(fill.quantity);
+    const std::int64_t close_qty = static_cast<std::int64_t>(std::min(old_abs_u64, fill_qty_u64));
     const double close_qty_d = static_cast<double>(close_qty);
-    const double old_abs_d = static_cast<double>(old_abs_i64);
+    const double old_abs_d = static_cast<double>(old_abs_u64);
 
     const double gross_pnl = (old_qty > 0) ? (fill.price - pos.avg_price) * close_qty_d
                                            : (pos.avg_price - fill.price) * close_qty_d;

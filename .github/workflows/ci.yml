@@ -44,8 +44,15 @@ jobs:
 
       - name: Smoke test CLI
         run: |
+          ./build/gen_data --out /tmp/qbt_gen_a --years 2 --start-year 2020 --seed 42
+          ./build/gen_data --out /tmp/qbt_gen_b --years 2 --start-year 2020 --seed 42
+          diff -ru /tmp/qbt_gen_a /tmp/qbt_gen_b
           ./build/qbt run --data data/AAA.csv --strategy sma --fast 20 --slow 50 --capital 100000 --commission-bps 1 --slippage-bps 2 --out results/
           ./build/qbt sweep --data data/AAA.csv --fast 5:30:5 --slow 20:80:20 --capital 100000 --commission-bps 1 --slippage-bps 2
+          ! ./build/qbt run --data data/AAA.csv,data/AAA.csv --strategy sma
+          ! ./build/qbt run --data data/AAA.csv --strategy sma --window 10
+          ! ./build/qbt run --data data/AAA.csv --strategy sma --capital 0x1p4
+          ! ./build/qbt run --data data/AAA.csv --strategy sma --out ../escape
 
   sanitizers:
     name: ASan + UBSan (gcc)

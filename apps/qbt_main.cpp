@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -8,7 +9,9 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -36,6 +39,7 @@ struct CommonOptions {
     std::vector<std::filesystem::path> data_paths;
     double capital = 100000.0;
     double weight = 1.0;
+    bool weight_explicit = false;
     bool allow_short = false;
     qbt::CostModel cost{};
     qbt::MetricsOptions metrics_opts{};
@@ -74,32 +78,76 @@ std::string to_lower_ascii(std::string_view sv) {
     return out;
 }
 
+bool is_strict_decimal(std::string_view s) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    std::size_t i = 0;
+    if (s[i] == '+' || s[i] == '-') {
+        ++i;
+        if (i >= s.size()) {
+            return false;
+        }
+    }
+    bool has_digits = false;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        has_digits = true;
+        ++i;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            has_digits = true;
+            ++i;
+        }
+    }
+    if (!has_digits) {
+        return false;
+    }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+            ++i;
+        }
+        bool has_exp_digits = false;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            has_exp_digits = true;
+            ++i;
+        }
+        if (!has_exp_digits) {
+            return false;
+        }
+    }
+    return i == s.size();
+}
+
 double parse_double_strict(std::string_view text, const char* flag) {
     if (text.empty()) {
         throw std::invalid_argument(std::string("Empty numeric value for ") + flag);
     }
-    const std::string s(text);
-    const std::string low = to_lower_ascii(s);
-    if (low == "nan" || low == "inf" || low == "+inf" || low == "-inf" || low == "infinity" ||
-        low == "+infinity" || low == "-infinity") {
-        throw std::invalid_argument(std::string("Non-finite value rejected for ") + flag);
+    if (!is_strict_decimal(text)) {
+        throw std::invalid_argument(std::string("Invalid finite decimal number for ") + flag +
+                                    ": '" + std::string(text) + "'");
     }
-    std::size_t idx = 0;
+    std::istringstream iss{std::string(text)};
+    iss.imbue(std::locale::classic());
     double val = 0.0;
-    try {
-        val = std::stod(s, &idx);
-    } catch (const std::exception&) {
-        throw std::invalid_argument(std::string("Invalid number for ") + flag + ": '" + s + "'");
-    }
-    if (idx != s.size() || !std::isfinite(val)) {
-        throw std::invalid_argument(std::string("Invalid number for ") + flag + ": '" + s + "'");
+    iss >> val;
+    if (iss.fail() || !iss.eof() || !std::isfinite(val)) {
+        throw std::invalid_argument(std::string("Invalid finite decimal number for ") + flag +
+                                    ": '" + std::string(text) + "'");
     }
     return val;
 }
 
 std::size_t parse_positive_size(std::string_view text, const char* flag) {
-    if (text.empty() || text.front() == '-') {
+    if (text.empty()) {
         throw std::invalid_argument(std::string("Expected positive integer for ") + flag);
+    }
+    for (char ch : text) {
+        if (ch < '0' || ch > '9') {
+            throw std::invalid_argument(std::string("Expected positive integer for ") + flag);
+        }
     }
     const std::string s(text);
     std::size_t idx = 0;
@@ -234,6 +282,7 @@ bool parse_common_flag(int& i, int argc, char* argv[], std::string_view arg, Com
         c.capital = parse_double_strict(require_value(i, argc, argv, "--capital"), "--capital");
     } else if (arg == "--weight") {
         c.weight = parse_double_strict(require_value(i, argc, argv, "--weight"), "--weight");
+        c.weight_explicit = true;
     } else if (arg == "--allow-short") {
         c.allow_short = true;
     } else if (arg == "--commission-bps") {
@@ -283,8 +332,14 @@ void validate_common(const CommonOptions& c) {
 
 qbt::HistoricalFeed load_feed(const std::vector<std::filesystem::path>& paths, bool verbose) {
     qbt::HistoricalFeed feed;
+    std::set<std::string> seen_symbols;
     for (const auto& p : paths) {
         const std::string sym = qbt::infer_symbol_from_path(p);
+        if (!seen_symbols.insert(sym).second) {
+            throw std::invalid_argument("Duplicate symbol '" + sym +
+                                        "' inferred from multiple --data files (including '" +
+                                        p.string() + "')");
+        }
         const qbt::LoadStats stats = feed.load_csv(p, sym);
         if (verbose) {
             std::cout << "[data] " << sym << " (" << p.string() << "): accepted="
@@ -301,6 +356,10 @@ qbt::HistoricalFeed load_feed(const std::vector<std::filesystem::path>& paths, b
         }
     }
     feed.reset();
+    if (verbose && feed.dropped_duplicates() > 0) {
+        std::cout << "[data] warning: dropped " << feed.dropped_duplicates()
+                  << " duplicate (timestamp, symbol) bar(s) during merge\n";
+    }
     if (feed.empty()) {
         throw std::runtime_error("No valid OHLCV bars loaded from the provided --data file(s)");
     }
@@ -349,21 +408,38 @@ void write_sweep_csv(const std::filesystem::path& path, const std::vector<SweepE
     if (!out.is_open()) {
         throw std::runtime_error("Failed to open sweep output file: " + path.string());
     }
+    auto write_num = [&out](double v) {
+        if (std::isnan(v)) {
+            out << "nan";
+        } else if (std::isinf(v)) {
+            out << (v > 0.0 ? "inf" : "-inf");
+        } else {
+            out << v;
+        }
+    };
     out << "Fast,Slow,TotalReturnPct,CAGRPct,VolatilityPct,Sharpe,Sortino,MaxDrawdownPct,"
            "MaxDDDurationBars,Calmar,Trades,WinRatePct,ProfitFactor\n";
     out << std::fixed << std::setprecision(4);
     for (const auto& e : rows) {
         const auto& m = e.metrics;
-        out << e.fast << ',' << e.slow << ',' << (m.total_return * 100.0) << ','
-            << (m.cagr * 100.0) << ',' << (m.annualized_volatility * 100.0) << ','
-            << m.sharpe_ratio << ',' << m.sortino_ratio << ',' << (m.max_drawdown * 100.0) << ','
-            << m.max_drawdown_duration << ',' << m.calmar_ratio << ',' << m.trade_count << ','
-            << (m.win_rate * 100.0) << ',';
-        if (std::isinf(m.profit_factor)) {
-            out << "inf";
-        } else {
-            out << m.profit_factor;
-        }
+        out << e.fast << ',' << e.slow << ',';
+        write_num(m.total_return * 100.0);
+        out << ',';
+        write_num(m.cagr * 100.0);
+        out << ',';
+        write_num(m.annualized_volatility * 100.0);
+        out << ',';
+        write_num(m.sharpe_ratio);
+        out << ',';
+        write_num(m.sortino_ratio);
+        out << ',';
+        write_num(m.max_drawdown * 100.0);
+        out << ',' << m.max_drawdown_duration << ',';
+        write_num(m.calmar_ratio);
+        out << ',' << m.trade_count << ',';
+        write_num(m.win_rate * 100.0);
+        out << ',';
+        write_num(m.profit_factor);
         out << '\n';
     }
     if (!out.good()) {
@@ -378,8 +454,10 @@ void print_metrics_table(const qbt::Metrics& m, const qbt::BacktestResult& res) 
     };
     auto fmt_num = [](double v, int prec = 2, std::string_view suffix = "") {
         std::ostringstream oss;
-        if (std::isinf(v)) {
-            oss << "inf";
+        if (std::isnan(v)) {
+            oss << "nan";
+        } else if (std::isinf(v)) {
+            oss << (v > 0.0 ? "inf" : "-inf");
         } else {
             oss << std::fixed << std::setprecision(prec) << v << suffix;
         }
@@ -401,9 +479,9 @@ void print_metrics_table(const qbt::Metrics& m, const qbt::BacktestResult& res) 
     print_row("Max drawdown", fmt_num(m.max_drawdown * 100.0, 2, "%"));
     print_row("Max DD duration (bars)", std::to_string(m.max_drawdown_duration));
     print_row("Calmar ratio", fmt_num(m.calmar_ratio, 3));
-    print_row("Win rate", fmt_num(m.win_rate * 100.0, 2, "%"));
-    print_row("Profit factor", fmt_num(m.profit_factor, 3));
-    print_row("Average trade P&L", fmt_num(m.average_trade_pnl, 2));
+    print_row("Win rate (closed)", m.trade_count == 0 ? "N/A" : fmt_num(m.win_rate * 100.0, 2, "%"));
+    print_row("Profit factor (closed)", m.trade_count == 0 ? "N/A" : fmt_num(m.profit_factor, 3));
+    print_row("Avg trade P&L (closed)", m.trade_count == 0 ? "N/A" : fmt_num(m.average_trade_pnl, 2));
     print_row("Total commission", fmt_num(m.total_commission, 2));
     print_row("Total slippage", fmt_num(m.total_slippage, 2));
     std::cout << "  ------------------------------------------\n";
@@ -436,6 +514,11 @@ void print_usage() {
 
 int cmd_run(int argc, char* argv[]) {
     RunOptions opts;
+    bool saw_fast = false;
+    bool saw_slow = false;
+    bool saw_window = false;
+    bool saw_entry_z = false;
+    bool saw_exit_z = false;
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help" || arg == "-h") {
@@ -449,33 +532,60 @@ int cmd_run(int argc, char* argv[]) {
             opts.strategy = to_lower_ascii(require_value(i, argc, argv, "--strategy"));
         } else if (arg == "--fast") {
             opts.fast = parse_positive_size(require_value(i, argc, argv, "--fast"), "--fast");
+            saw_fast = true;
         } else if (arg == "--slow") {
             opts.slow = parse_positive_size(require_value(i, argc, argv, "--slow"), "--slow");
+            saw_slow = true;
         } else if (arg == "--window") {
             opts.window = parse_positive_size(require_value(i, argc, argv, "--window"), "--window");
+            saw_window = true;
         } else if (arg == "--entry-z") {
             opts.entry_z =
                 parse_double_strict(require_value(i, argc, argv, "--entry-z"), "--entry-z");
+            saw_entry_z = true;
         } else if (arg == "--exit-z") {
             opts.exit_z = parse_double_strict(require_value(i, argc, argv, "--exit-z"), "--exit-z");
+            saw_exit_z = true;
         } else {
             throw std::invalid_argument("Unknown option for 'run': " + std::string(arg));
         }
     }
 
     validate_common(opts.common);
+    if (!opts.common.weight_explicit && opts.common.data_paths.size() > 1) {
+        // Avoid accidental N x 100% leverage when running multiple symbols without --weight.
+        opts.common.weight = 1.0 / static_cast<double>(opts.common.data_paths.size());
+    }
+
     std::unique_ptr<qbt::Strategy> strat;
     if (opts.strategy == "buyhold" || opts.strategy == "buy_and_hold") {
+        if (saw_fast || saw_slow || saw_window || saw_entry_z || saw_exit_z) {
+            throw std::invalid_argument(
+                "Flags --fast/--slow/--window/--entry-z/--exit-z do not apply to 'buyhold'");
+        }
         strat = std::make_unique<qbt::BuyAndHold>(opts.common.weight);
     } else if (opts.strategy == "sma") {
+        if (saw_window || saw_entry_z || saw_exit_z) {
+            throw std::invalid_argument(
+                "Flags --window/--entry-z/--exit-z do not apply to 'sma'");
+        }
         strat = std::make_unique<qbt::SmaCrossover>(opts.fast, opts.slow, opts.common.weight,
                                                     opts.common.allow_short);
     } else if (opts.strategy == "zscore") {
+        if (saw_fast || saw_slow) {
+            throw std::invalid_argument("Flags --fast/--slow do not apply to 'zscore'");
+        }
         strat = std::make_unique<qbt::ZScoreMeanReversion>(
             opts.window, opts.entry_z, opts.exit_z, opts.common.allow_short, opts.common.weight);
     } else {
         throw std::invalid_argument("Unknown strategy '" + opts.strategy +
                                     "'. Expected buyhold, sma, or zscore");
+    }
+
+    if (!opts.common.weight_explicit && opts.common.data_paths.size() > 1) {
+        std::cout << "[config] defaulting per-symbol --weight to " << std::fixed
+                  << std::setprecision(4) << opts.common.weight << " (equal weight across "
+                  << opts.common.data_paths.size() << " symbols)\n";
     }
 
     std::filesystem::path safe_out;
@@ -522,6 +632,12 @@ int cmd_sweep(int argc, char* argv[]) {
     }
 
     validate_common(opts.common);
+    if (!opts.common.weight_explicit && opts.common.data_paths.size() > 1) {
+        opts.common.weight = 1.0 / static_cast<double>(opts.common.data_paths.size());
+        std::cout << "[config] defaulting per-symbol --weight to " << std::fixed
+                  << std::setprecision(4) << opts.common.weight << " (equal weight across "
+                  << opts.common.data_paths.size() << " symbols)\n";
+    }
 
     std::vector<std::pair<std::size_t, std::size_t>> grid;
     for (std::size_t f = opts.fast_range.start; f <= opts.fast_range.end;
@@ -553,7 +669,6 @@ int cmd_sweep(int argc, char* argv[]) {
     }
 
     const qbt::HistoricalFeed base_feed = load_feed(opts.common.data_paths, true);
-    const std::vector<qbt::Bar>& shared_bars = base_feed.bars();
 
     const unsigned hw = std::thread::hardware_concurrency();
     const std::size_t worker_count =
@@ -572,8 +687,8 @@ int cmd_sweep(int argc, char* argv[]) {
         futures.push_back(std::async(std::launch::async, [&, begin, end]() {
             std::vector<SweepEntry> local_results;
             local_results.reserve(end - begin);
-            qbt::HistoricalFeed local_feed;
-            local_feed.add_bars(shared_bars);
+            // Copy already-finalized feed directly instead of re-validating and re-sorting per thread.
+            qbt::HistoricalFeed local_feed = base_feed;
             qbt::Engine engine(qbt::EngineConfig{opts.common.capital, opts.common.cost});
             for (std::size_t idx = begin; idx < end; ++idx) {
                 const auto [fast, slow] = grid[idx];
@@ -594,7 +709,12 @@ int cmd_sweep(int argc, char* argv[]) {
     }
 
     std::sort(results.begin(), results.end(), [](const SweepEntry& a, const SweepEntry& b) {
-        if (a.metrics.sharpe_ratio != b.metrics.sharpe_ratio) {
+        const bool a_ok = std::isfinite(a.metrics.sharpe_ratio);
+        const bool b_ok = std::isfinite(b.metrics.sharpe_ratio);
+        if (a_ok != b_ok) {
+            return a_ok;
+        }
+        if (a_ok && a.metrics.sharpe_ratio != b.metrics.sharpe_ratio) {
             return a.metrics.sharpe_ratio > b.metrics.sharpe_ratio;
         }
         if (a.metrics.total_return != b.metrics.total_return) {

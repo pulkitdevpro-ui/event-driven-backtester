@@ -191,5 +191,57 @@ TEST(HistoricalFeedTest, RejectsInvalidManualBars) {
                  std::invalid_argument);
 }
 
+TEST(CsvLoaderTest, HandlesBomWithWhitespaceQuotedFieldsAndCrlfBoundary) {
+    TempDir tmp;
+    const auto bom_file = tmp.write(
+        "bom.csv",
+        "\xEF\xBB\xBF Date,Open,High,Low,Close,\"Notes, Extra\",Volume\r\n"
+        "\"2023-01-02\",10,12,9,11,\"a, \"\"quoted\"\" note\",500\r\n"
+        "2023-01-03,0x1p4,18,15,17,\"hex reject\",500\r\n");
+    const auto res = qbt::load_csv_bars(bom_file, "AAA");
+    ASSERT_EQ(res.bars.size(), 1u);
+    EXPECT_EQ(res.bars[0].ts, 20230102000000LL);
+    EXPECT_EQ(res.stats.skipped_bad_rows, 1u);
+
+    // Valid CRLF line whose payload length equals max_line_bytes must not be rejected.
+    const std::string header = "Date,Open,High,Low,Close,Volume";
+    const std::string row = "2023-01-02,10,12,9,11,500";
+    qbt::LoadOptions opts;
+    opts.max_line_bytes = header.size();
+    const auto exact_file = tmp.write("exact.csv", header + "\r\n" + row + "\r\n");
+    const auto exact_res = qbt::load_csv_bars(exact_file, "AAA", opts);
+    ASSERT_EQ(exact_res.bars.size(), 1u);
+    EXPECT_EQ(exact_res.stats.skipped_bad_rows, 0u);
+}
+
+TEST(CsvLoaderTest, CapsWarningsAndResetsCursorOnMidIterationAdd) {
+    TempDir tmp;
+    std::string content = "Date,Open,High,Low,Close,Volume\n";
+    for (int i = 0; i < 10; ++i) {
+        content += "bad,bad,bad,bad,bad,bad\n";
+    }
+    qbt::LoadOptions opts;
+    opts.max_warnings = 3;
+    const auto res = qbt::load_csv_bars(tmp.write("manybad.csv", content), "AAA", opts);
+    EXPECT_EQ(res.stats.skipped_bad_rows, 10u);
+    EXPECT_EQ(res.stats.warnings.size(), 3u);
+
+    qbt::HistoricalFeed feed;
+    feed.add_bars({
+        qbt::Bar{20230102000000LL, "AAA", 10.0, 11.0, 9.0, 10.5, 100.0},
+        qbt::Bar{20230103000000LL, "AAA", 10.5, 12.0, 10.0, 11.0, 100.0},
+    });
+    feed.reset();
+    EXPECT_EQ(feed.next().ts, 20230102000000LL);
+    // Mid-iteration add with a duplicate resets cursor safely instead of throwing out_of_range.
+    feed.add_bars({
+        qbt::Bar{20230102000000LL, "AAA", 10.0, 11.0, 9.0, 10.5, 100.0},
+        qbt::Bar{20230101000000LL, "AAA", 9.0, 10.0, 8.5, 9.5, 100.0},
+    });
+    ASSERT_TRUE(feed.has_next());
+    EXPECT_EQ(feed.next().ts, 20230101000000LL);
+    EXPECT_EQ(feed.size(), 3u);
+}
+
 }  // namespace
 

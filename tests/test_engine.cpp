@@ -192,4 +192,49 @@ TEST(EngineTest, SupportsImmediateAndDeferredOrderCancellation) {
     EXPECT_DOUBLE_EQ(res.final_equity, 100000.0);
 }
 
+class BankruptAndOnEndOrderStrategy final : public qbt::Strategy {
+public:
+    explicit BankruptAndOnEndOrderStrategy(bool submit_in_end) : submit_in_end_(submit_in_end) {}
+
+    void on_bar(const qbt::Bar& bar, qbt::Context& ctx) override {
+        if (submit_in_end_) {
+            return;
+        }
+        if (bar.ts == qbt::parse_timestamp("2023-01-02")) {
+            // Leveraged short 100 shares @ 100; day 2 opens at 1500 -> equity = -130,000.
+            ctx.submit_market(bar.symbol, qbt::Side::Sell, 100);
+        } else if (bar.ts == qbt::parse_timestamp("2023-01-03")) {
+            EXPECT_LT(ctx.equity(), 0.0);
+            // Requesting +100% long when equity < 0 must NOT open a flipped short position.
+            EXPECT_FALSE(ctx.order_target_percent(bar.symbol, 1.0).has_value());
+        }
+    }
+
+    void on_end(qbt::Context& ctx) override {
+        if (submit_in_end_) {
+            EXPECT_THROW((void)ctx.submit_market("AAA", qbt::Side::Buy, 1), std::logic_error);
+        }
+    }
+
+private:
+    bool submit_in_end_;
+};
+
+TEST(EngineTest, RefusesPositiveTargetSizingWhenEquityNonPositiveAndBlocksOnEndOrders) {
+    qbt::HistoricalFeed feed;
+    feed.add_bars({
+        make_bar("2023-01-02", "AAA", 100.0, 101.0, 99.0, 100.0),
+        make_bar("2023-01-03", "AAA", 1500.0, 1510.0, 1490.0, 1500.0),
+        make_bar("2023-01-04", "AAA", 1500.0, 1510.0, 1490.0, 1500.0),
+    });
+
+    qbt::Engine engine(qbt::EngineConfig{10000.0, {}});
+    BankruptAndOnEndOrderStrategy bankrupt(false);
+    const auto res = engine.run(feed, bankrupt);
+    EXPECT_EQ(res.fills_count, 1u);
+
+    BankruptAndOnEndOrderStrategy end_order(true);
+    (void)engine.run(feed, end_order);
+}
+
 }  // namespace
