@@ -62,5 +62,6 @@ if(QBT_BUILD_TESTS)
     endfunction()
 
     qbt_add_test(test_types_and_feed tests/test_types_and_feed.cpp)
+    qbt_add_test(test_indicators tests/test_indicators.cpp)
 endif()
 
