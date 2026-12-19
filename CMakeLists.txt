@@ -41,6 +41,11 @@ target_include_directories(qbt_core PUBLIC
 )
 target_link_libraries(qbt_core PUBLIC qbt_warnings)
 
+find_package(Threads REQUIRED)
+
+add_executable(qbt apps/qbt_main.cpp)
+target_link_libraries(qbt PRIVATE qbt_core Threads::Threads)
+
 add_executable(gen_data tools/gen_data.cpp)
 target_link_libraries(gen_data PRIVATE qbt_core)
 
