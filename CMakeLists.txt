@@ -41,6 +41,9 @@ target_include_directories(qbt_core PUBLIC
 )
 target_link_libraries(qbt_core PUBLIC qbt_warnings)
 
+add_executable(gen_data tools/gen_data.cpp)
+target_link_libraries(gen_data PRIVATE qbt_core)
+
 if(QBT_BUILD_TESTS)
     enable_testing()
 
