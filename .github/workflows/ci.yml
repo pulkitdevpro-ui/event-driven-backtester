@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libgtest-dev ${{ matrix.compiler == 'clang' && 'clang' || 'g++' }}
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke test CLI
+        run: |
+          ./build/qbt run --data data/AAA.csv --strategy sma --fast 20 --slow 50 --capital 100000 --commission-bps 1 --slippage-bps 2 --out results/
+          ./build/qbt sweep --data data/AAA.csv --fast 5:30:5 --slow 20:80:20 --capital 100000 --commission-bps 1 --slippage-bps 2
+
+  sanitizers:
+    name: ASan + UBSan (gcc)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libgtest-dev
+
+      - name: Configure with sanitizers
+        run: cmake -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBT_ENABLE_SANITIZERS=ON
+
+      - name: Build with sanitizers
+        run: cmake --build build-san
+
+      - name: Run unit tests under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-san --output-on-failure
+
+      - name: Smoke test CLI under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ./build-san/qbt run --data data/AAA.csv --strategy sma --fast 20 --slow 50 --capital 100000 --commission-bps 1 --slippage-bps 2 --out results-san/
+          ./build-san/qbt sweep --data data/AAA.csv --fast 5:20:5 --slow 20:60:20 --capital 100000 --commission-bps 1 --slippage-bps 2
+
