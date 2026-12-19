@@ -201,9 +201,9 @@ public:
             return;
         }
         if (bar.ts == qbt::parse_timestamp("2023-01-02")) {
-            // Leveraged short 100 shares @ 100; day 2 opens at 1500 -> equity = -130,000.
+            // Submits short 100 @ day-2 open (100.0); day-3 jump to 1500 drives equity to -130,000.
             ctx.submit_market(bar.symbol, qbt::Side::Sell, 100);
-        } else if (bar.ts == qbt::parse_timestamp("2023-01-03")) {
+        } else if (bar.ts == qbt::parse_timestamp("2023-01-04")) {
             EXPECT_LT(ctx.equity(), 0.0);
             // Requesting +100% long when equity < 0 must NOT open a flipped short position.
             EXPECT_FALSE(ctx.order_target_percent(bar.symbol, 1.0).has_value());
@@ -224,8 +224,9 @@ TEST(EngineTest, RefusesPositiveTargetSizingWhenEquityNonPositiveAndBlocksOnEndO
     qbt::HistoricalFeed feed;
     feed.add_bars({
         make_bar("2023-01-02", "AAA", 100.0, 101.0, 99.0, 100.0),
-        make_bar("2023-01-03", "AAA", 1500.0, 1510.0, 1490.0, 1500.0),
+        make_bar("2023-01-03", "AAA", 100.0, 101.0, 99.0, 100.0),
         make_bar("2023-01-04", "AAA", 1500.0, 1510.0, 1490.0, 1500.0),
+        make_bar("2023-01-05", "AAA", 1500.0, 1510.0, 1490.0, 1500.0),
     });
 
     qbt::Engine engine(qbt::EngineConfig{10000.0, {}});
