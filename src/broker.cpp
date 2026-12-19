@@ -52,23 +52,41 @@ SimulatedBroker::SimulatedBroker(CostModel cost_model) : cost_model_(cost_model)
     cost_model_.validate();
 }
 
+OrderId SimulatedBroker::allocate_order_id() noexcept {
+    return next_order_id_++;
+}
+
+void SimulatedBroker::enqueue_order(Order order) {
+    if (order.id == 0) {
+        throw std::invalid_argument("Order id must be > 0");
+    }
+    if (order.symbol.empty()) {
+        throw std::invalid_argument("Order symbol must not be empty");
+    }
+    if (order.quantity <= 0) {
+        throw std::invalid_argument("Order quantity must be > 0");
+    }
+    if (!is_valid_timestamp(order.submitted_ts)) {
+        throw std::invalid_argument("Order submitted_ts is not a valid timestamp");
+    }
+    if (order.type == OrderType::Limit && !is_finite_positive(order.limit_price)) {
+        throw std::invalid_argument("Limit order price must be finite and > 0");
+    }
+    const auto dup = std::find_if(open_orders_.begin(), open_orders_.end(),
+                                  [id = order.id](const Order& o) { return o.id == id; });
+    if (dup != open_orders_.end()) {
+        throw std::invalid_argument("Duplicate open order id: " + std::to_string(order.id));
+    }
+    if (order.type == OrderType::Market) {
+        order.limit_price = 0.0;
+    }
+    open_orders_.push_back(std::move(order));
+}
+
 OrderId SimulatedBroker::submit_order(const std::string& symbol, Side side, OrderType type,
                                       std::int64_t quantity, Timestamp submitted_ts,
                                       double limit_price) {
-    if (symbol.empty()) {
-        throw std::invalid_argument("Order symbol must not be empty");
-    }
-    if (quantity <= 0) {
-        throw std::invalid_argument("Order quantity must be > 0");
-    }
-    if (!is_valid_timestamp(submitted_ts)) {
-        throw std::invalid_argument("Order submitted_ts is not a valid timestamp");
-    }
-    if (type == OrderType::Limit && !is_finite_positive(limit_price)) {
-        throw std::invalid_argument("Limit order price must be finite and > 0");
-    }
-
-    const OrderId id = next_order_id_++;
+    const OrderId id = allocate_order_id();
     Order order;
     order.id = id;
     order.symbol = symbol;
@@ -77,7 +95,7 @@ OrderId SimulatedBroker::submit_order(const std::string& symbol, Side side, Orde
     order.quantity = quantity;
     order.limit_price = (type == OrderType::Limit) ? limit_price : 0.0;
     order.submitted_ts = submitted_ts;
-    open_orders_.push_back(std::move(order));
+    enqueue_order(std::move(order));
     return id;
 }
 

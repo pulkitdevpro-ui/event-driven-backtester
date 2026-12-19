@@ -32,6 +32,13 @@ class SimulatedBroker {
 public:
     explicit SimulatedBroker(CostModel cost_model = {});
 
+    // Reserves the next monotonic order ID so queued OrderEvents carry stable IDs for cancel().
+    [[nodiscard]] OrderId allocate_order_id() noexcept;
+
+    // Inserts a validated order (with an ID allocated by this broker or non-zero unique ID)
+    // into the working book; throws std::invalid_argument on invalid fields or duplicate ID.
+    void enqueue_order(Order order);
+
     // Queues a validated market or GTC limit order tagged with submitted_ts.
     // Throws std::invalid_argument on empty symbol, non-positive quantity, or bad limit price.
     OrderId submit_order(const std::string& symbol, Side side, OrderType type,
