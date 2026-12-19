@@ -1,5 +1,7 @@
 # Event-Driven Backtester (`qbt`)
 
+[![CI](https://github.com/pulkitdevpro-ui/event-driven-backtester/actions/workflows/ci.yml/badge.svg)](https://github.com/pulkitdevpro-ui/event-driven-backtester/actions/workflows/ci.yml)
+
 A deterministic **C++20 event-driven backtesting engine** built with only the standard library and GoogleTest. It simulates historical trading strategies bar-by-bar while enforcing strict execution timing, explicit transaction costs, and defensive CSV validation.
 
 ## 1. Why This Exists
@@ -73,7 +75,7 @@ cmake --build build-san
 ctest --test-dir build-san --output-on-failure
 ```
 
-> Note: The committed `build` tests were run locally on Windows with MSYS2 MinGW64 GCC 16.1.0, Ninja 1.13.2, CMake 4.4.0, and GoogleTest 1.17.0. Local MinGW64 GCC does not ship `libasan`/`libubsan`, so AddressSanitizer and UndefinedBehaviorSanitizer run in the Ubuntu CI job (`.github/workflows/ci.yml`).
+> Note: The unit tests were also run locally on Windows with MSYS2 MinGW64 GCC 16.1.0, Ninja 1.13.2, CMake 4.4.0, and GoogleTest 1.17.0. Local MinGW64 GCC does not ship `libasan`/`libubsan`, so AddressSanitizer and UndefinedBehaviorSanitizer run in the Ubuntu CI job (`.github/workflows/ci.yml`).
 
 ## 5. Usage Examples
 
@@ -168,7 +170,19 @@ private:
 };
 ```
 
-## 8. Limitations & Future Work
+## 8. How I Built This
+
+This project was built with an AI coding agent, and I want to be clear about the split of work.
+
+- **I wrote the plan first:** the goal (stop look-ahead bias, ignored costs and dirty data), the folder layout, the module order, and rules for the agent: one module at a time, tests with every module, never skip or weaken a test to get green, never invent results, no extra dependencies, and treat CSV files and CLI arguments as untrusted input.
+- **The agent wrote most of the code** from that plan, module by module: data feed, indicators, broker and portfolio, engine, strategies, metrics, data generator, then the CLI.
+- **I did not take the output on trust.** Correctness rests on checks that do not depend on the agent being right: GoogleTest suites that prove orders never fill on the bar that produced them, an accounting identity checked across partial closes, shorts and flips, rejection tests for bad CSV rows, CI smoke checks that bad CLI flags exit with an error, and the full suite under AddressSanitizer + UBSan in CI on both GCC and Clang.
+- **An audit pass after the first version found real bugs** (numerical drift in rolling statistics, gaps in CLI validation, negative-equity edge cases). Each was fixed together with regression tests.
+- **Results are from real runs** of `./build/qbt` on the committed synthetic data, and anyone can reproduce them with the commands above.
+
+What I learned most: a precise written spec plus tests that check behaviour, not just code that compiles, is what makes AI-generated code safe to rely on.
+
+## 9. Limitations & Future Work
 
 **Current limitations:**
 - **Daily bars**: the engine supports timestamped bars down to seconds, but bundled sample data and default annualization (`252`) target daily equity bars.
@@ -184,6 +198,6 @@ private:
 - Stop-loss / take-profit bracket orders
 - Borrow/financing costs and margin checks
 
-## 9. Disclaimer
+## 10. Disclaimer
 
 This software is strictly an **educational and research tool**. Nothing in this repository constitutes financial, investment, or trading advice. Backtested results — especially on synthetic data — do not guarantee future performance.
